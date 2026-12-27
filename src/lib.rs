@@ -1,3 +1,6 @@
+pub mod model;
+pub mod engine;
+pub mod hid;
 /// Normalize a logical HID axis without substituting screen or pointer coordinates.
 /// HID parser values are unsigned bit patterns even on a signed logical axis.
 pub fn normalize(raw: u32, bits: u16, min: i32, max: i32) -> Option<f64> {
