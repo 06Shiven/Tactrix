@@ -1,1 +1,4 @@
-1a503de40be9a42fe61d8a89f5e6f3d73dbce4ed3d2ff0566357b0d2945beb09  tactrix-probe.exe
+aa9c6a72bd543ec3e2676f52ef2692f5dad7aba95de47454771fb5233af4f335  tactrix.exe
+900ea975e4fe410eacb1b405ad698a4e6c1dd4da533841eb27e22aa397fde39b  tactrix-probe.exe
+7b5a97aa3fa86e2961cacb918ea63f4bfa6c6fc21cf97087924a866762d491c4  third-party-notices.zip
+2bbc44392b18d806378e6249297d189e6753f30085e07c106497fcf3cc7c98b1  tactrix-0.2.0-windows-x64.zip
