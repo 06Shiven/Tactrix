@@ -77,7 +77,8 @@ impl Controller {
                 .ok_or("Display brightness control unavailable")?;
             let values = HashMap::from([
                 ("Brightness".into(), wmi::Variant::UI1(level as u8)),
-                ("Timeout".into(), wmi::Variant::UI4(0)),
+                // WMI Automation encodes CIM_UINT32 method parameters as VT_I4.
+                ("Timeout".into(), wmi::Variant::I4(0)),
             ]);
             let out = wmi
                 .exec_method_native_wrapper(
@@ -88,7 +89,13 @@ impl Controller {
                 )
                 .map_err(|e| e.to_string())?;
             if let Some(out) = out {
-                if let Ok(wmi::Variant::UI4(code)) = out.get_property("ReturnValue") {
+                let result = out.get_property("ReturnValue").map_err(|e| e.to_string())?;
+                let code = match result {
+                    wmi::Variant::UI4(code) => code,
+                    wmi::Variant::I4(code) => code as u32,
+                    _ => return Err("Unexpected display return type".into()),
+                };
+                {
                     if code != 0 {
                         return Err(format!("Display returned {code}"));
                     }
@@ -336,5 +343,54 @@ mod tests {
         assert!((0.0..=1.0).contains(&volume));
         let level = ctl.brightness(0).expect("read internal panel level");
         assert!((0..=100).contains(&level));
+    }
+
+    #[test]
+    #[ignore = "temporarily adjusts and restores the interactive speaker endpoint"]
+    fn physical_volume_write_and_restore() {
+        let mut ctl = Controller::new();
+        let endpoint = ctl.endpoint(false).unwrap();
+        let old = unsafe { endpoint.GetMasterVolumeLevelScalar().unwrap() };
+        let zone = Zone {
+            action: Action::Volume,
+            ..Default::default()
+        };
+        let delta = if old > 0.95 { -3 } else { 3 };
+        let written = ctl.perform(&zone, delta, null_mut());
+        let actual = unsafe { endpoint.GetMasterVolumeLevelScalar() };
+        unsafe { endpoint.SetMasterVolumeLevelScalar(old, null()).unwrap() };
+        written.unwrap();
+        let moved = actual.unwrap() - old;
+        assert!(moved * delta as f32 > 0.0, "volume did not move");
+        assert!((unsafe { endpoint.GetMasterVolumeLevelScalar().unwrap() } - old).abs() < 0.005);
+    }
+
+    #[test]
+    #[ignore = "temporarily adjusts and restores the interactive internal display"]
+    fn physical_brightness_write_and_restore() {
+        let mut ctl = Controller::new();
+        let old = ctl.brightness(0).unwrap();
+        let delta = if old > 95 { -3 } else { 3 };
+        let written = ctl.brightness(delta);
+        let mut actual = old;
+        for _ in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            actual = ctl.brightness(0).unwrap();
+            if actual != old {
+                break;
+            }
+        }
+        if actual != old {
+            ctl.brightness(old - actual).unwrap();
+            for _ in 0..12 {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                if ctl.brightness(0).unwrap() == old {
+                    break;
+                }
+            }
+        }
+        written.unwrap();
+        assert!((actual - old) * delta > 0, "brightness did not move");
+        assert_eq!(ctl.brightness(0).unwrap(), old);
     }
 }
