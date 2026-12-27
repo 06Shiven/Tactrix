@@ -180,7 +180,7 @@ pub fn pad(
     });
     let old = *sel;
     let rect = nr(bounds(old, &p.zones[old]));
-    let vx = if old % 3 == 0 {
+    let vx = if old.is_multiple_of(3) {
         rect.right()
     } else {
         rect.left()
@@ -207,7 +207,7 @@ pub fn pad(
         if let Some(pos) = response.interact_pointer_pos() {
             let (x, y) = npos(pos);
             if sx {
-                p.zones[i].w = (if i % 3 == 0 { x } else { 1. - x }).clamp(0.01, 0.48)
+                p.zones[i].w = (if i.is_multiple_of(3) { x } else { 1. - x }).clamp(0.01, 0.48)
             }
             if sy {
                 p.zones[i].h = (if i / 3 == 0 { y } else { 1. - y }).clamp(0.01, 0.48)
@@ -306,7 +306,11 @@ pub fn pad(
     }
     let q = nr(bounds(*sel, &p.zones[*sel]));
     if *sel % 3 != 1 {
-        let x = if *sel % 3 == 0 { q.right() } else { q.left() };
+        let x = if sel.is_multiple_of(3) {
+            q.right()
+        } else {
+            q.left()
+        };
         painter.rect_filled(
             Rect::from_center_size(pos2(x, q.center().y), vec2(3., 17.)),
             2,
