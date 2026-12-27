@@ -51,6 +51,10 @@ pub struct Shared {
     pub status: Status,
 }
 pub type Bus = Arc<Mutex<Shared>>;
+pub const HIDE_TO_TRAY: u32 = WM_APP + 8;
+const SHELL_RESTART: u32 = WM_APP + 9;
+const TRAY_EVENT: u32 = WM_APP + 10;
+static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const TRAY: u32 = WM_APP + 2;
 pub const CONFIG: u32 = WM_APP + 3;
 pub const PREVIEW: u32 = WM_APP + 4;
@@ -125,6 +129,14 @@ type Work = (Zone, i32, usize, u64);
 // Broadcasts are delivered directly to the window procedure. Queue discovery on
 // the message-loop thread so a system callback cannot re-enter gesture state.
 unsafe extern "system" fn host_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == TRAY {
+        PostMessageW(h, TRAY_EVENT, w, l);
+        return 0;
+    }
+    if msg >= 0xc000 && msg == TASKBAR_CREATED.load(std::sync::atomic::Ordering::Relaxed) {
+        PostMessageW(h, SHELL_RESTART, 0, 0);
+        return 0;
+    }
     if matches!(
         msg,
         WM_POWERBROADCAST | WM_INPUT_DEVICE_CHANGE | WM_DISPLAYCHANGE
@@ -179,6 +191,10 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
     let mut ctx = context();
     let mut active = 0;
     let origin = Instant::now();
+    TASKBAR_CREATED.store(
+        RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let mut tray = Tray::new(h);
     let mut overlay = crate::overlay::Overlay::new(inst);
     let (tx, rx) = mpsc::sync_channel::<Work>(12);
@@ -250,7 +266,7 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
         if !hot {
             b.status.error = "Ctrl+Alt+F12 is in use. Pause gestures in Settings.".into()
         }
-        tray.set(b.cfg.tray);
+        tray.ensure();
         b.ctx.request_repaint();
     }
     let mut message: MSG = zeroed();
@@ -279,8 +295,6 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
                 }
             }
             CONFIG => {
-                let b = bus.lock().unwrap();
-                tray.set(b.cfg.tray);
                 for e in engines.values_mut() {
                     e.configuration_changed();
                 }
@@ -311,15 +325,37 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
                 overlay.hide();
                 KillTimer(h, 2);
             }
-            TRAY => {
-                if l as u32 == WM_LBUTTONUP || l as u32 == WM_RBUTTONUP {
+            HIDE_TO_TRAY | SHELL_RESTART => {
+                if msg == SHELL_RESTART {
+                    tray.on = false
+                }
+                let win = bus.lock().unwrap().status.window as HWND;
+                if tray.ensure() {
+                    if msg == HIDE_TO_TRAY && !win.is_null() {
+                        ShowWindowAsync(win, SW_HIDE);
+                    }
+                } else {
+                    if !win.is_null() && IsWindowVisible(win) == 0 {
+                        ShowWindowAsync(win, SW_SHOW);
+                    }
                     let mut b = bus.lock().unwrap();
-                    let win = b.status.window as HWND;
+                    b.status.error =
+                        "Windows notification area unavailable. Close again to retry.".into();
+                    b.ctx.request_repaint();
+                }
+            }
+            TRAY | TRAY_EVENT => {
+                if l as u32 == WM_LBUTTONUP || l as u32 == WM_RBUTTONUP {
+                    let (cfg, paused, win) = {
+                        let b = bus.lock().unwrap();
+                        (b.cfg.clone(), b.status.paused, b.status.window as HWND)
+                    };
                     let choice = if l as u32 == WM_LBUTTONUP {
                         1
                     } else {
-                        tray.menu(h, &b.cfg, b.status.paused)
+                        tray.menu(h, &cfg, paused)
                     };
+                    let mut b = bus.lock().unwrap();
                     match choice {
                         1 => {
                             ShowWindowAsync(win, SW_RESTORE);
@@ -331,6 +367,7 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
                             let _ = b.cfg.save(&Config::path());
                         }
                         4 => {
+                            ShowWindowAsync(win, SW_SHOW);
                             b.status.exit = true;
                         }
                         5 => {
@@ -470,7 +507,7 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
     }
     RECEIVER.store(0, std::sync::atomic::Ordering::Relaxed);
     UnhookWinEvent(hook);
-    tray.set(false);
+    Shell_NotifyIconW(NIM_DELETE, &tray.data);
     UnregisterHotKey(h, 1);
     overlay.close();
     DestroyWindow(h);
@@ -532,7 +569,7 @@ impl Tray {
         data.uID = 1;
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = TRAY;
-        data.hIcon = LoadIconW(GetModuleHandleW(null()), std::ptr::dangling::<u16>());
+        data.hIcon = LoadIconW(GetModuleHandleW(null()), std::ptr::without_provenance(1));
         if data.hIcon.is_null() {
             data.hIcon = LoadIconW(null_mut(), IDI_APPLICATION)
         }
@@ -540,11 +577,10 @@ impl Tray {
         data.szTip[..tip.len()].copy_from_slice(&tip);
         Self { data, on: false }
     }
-    unsafe fn set(&mut self, on: bool) {
-        if on != self.on {
-            self.on =
-                Shell_NotifyIconW(if on { NIM_ADD } else { NIM_DELETE }, &self.data) != 0 && on
-        }
+    unsafe fn ensure(&mut self) -> bool {
+        self.on = (self.on && Shell_NotifyIconW(NIM_MODIFY, &self.data) != 0)
+            || Shell_NotifyIconW(NIM_ADD, &self.data) != 0;
+        self.on
     }
     unsafe fn menu(&self, h: HWND, c: &Config, paused: bool) -> i32 {
         let m = CreatePopupMenu();
@@ -589,5 +625,85 @@ impl Tray {
         );
         DestroyMenu(m);
         r
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    unsafe fn wait_until(stage: &str, mut ready: impl FnMut() -> bool) {
+        let end = Instant::now() + std::time::Duration::from_secs(4);
+        while !ready() {
+            assert!(Instant::now() < end, "timed out at {stage}");
+            let mut msg = zeroed();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a signed-in Windows desktop with Explorer"]
+    fn shell_icon_hides_and_restores_editor() {
+        unsafe {
+            let window = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                wide("STATIC").as_ptr(),
+                wide("Tactrix shell test").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!window.is_null());
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+            let cfg = Config {
+                enabled: false,
+                ..Default::default()
+            };
+            let bus = Arc::new(Mutex::new(Shared {
+                cfg: Arc::new(cfg),
+                generation: 0,
+                ctx: egui::Context::default(),
+                status: Status {
+                    window: window as usize,
+                    ..Default::default()
+                },
+            }));
+            let worker = start(bus.clone());
+            wait_until("start input", || bus.lock().unwrap().status.backend != 0);
+            let host = bus.lock().unwrap().status.backend as HWND;
+            // An icon in collapsed overflow can lack an on-screen rectangle.
+            // Explorer accepts a modification only for an already registered icon.
+            let icon = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: host,
+                uID: 1,
+                ..zeroed()
+            };
+            assert!(
+                !FindWindowW(wide("Shell_TrayWnd").as_ptr(), null()).is_null(),
+                "Explorer taskbar unavailable on this desktop"
+            );
+            wait_until("confirm shell registration", || {
+                Shell_NotifyIconW(NIM_MODIFY, &icon) != 0
+            });
+            post(&bus, HIDE_TO_TRAY);
+            wait_until("hide editor", || IsWindowVisible(window) == 0);
+            assert_eq!(IsIconic(window), 0);
+            SendMessageW(host, TRAY, 1, WM_LBUTTONUP as isize);
+            wait_until("restore editor", || IsWindowVisible(window) != 0);
+            post(&bus, WM_CLOSE);
+            worker.join().unwrap();
+            DestroyWindow(window);
+        }
     }
 }

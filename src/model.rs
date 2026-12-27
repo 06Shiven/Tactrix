@@ -258,7 +258,6 @@ pub struct Config {
     pub overlay_top: bool,
     pub overlay_width: i32,
     pub battery: bool,
-    pub tray: bool,
     pub tutorial: bool,
 }
 impl Default for Config {
@@ -279,7 +278,6 @@ impl Default for Config {
             overlay_top: false,
             overlay_width: 236,
             battery: false,
-            tray: true,
             tutorial: true,
         }
     }

@@ -527,10 +527,10 @@ ui.add(Slider::new(&mut z.priority,-20..=20).text("Overlap priority"));ComboBox:
                 );
                 card().show(ui,|ui|{ui.checkbox(&mut self.cfg.enabled,"Enable gesture engine");
 ui.checkbox(&mut self.cfg.gaming,"Gaming mode · suspend gestures");
-ui.checkbox(&mut self.cfg.tray,"Show system tray icon");
+
 ui.checkbox(&mut self.cfg.battery,"Battery saver · limit live preview to 15 fps");
 let mut st=self.startup;if ui.checkbox(&mut st,"Launch at Windows sign-in").changed(){match startup(st){Ok(())=>self.startup=st,Err(e)=>self.notice=e}}
-if ui.button(if s.paused{"Resume gestures"}else{"Pause gestures"}).clicked(){let mut b=self.bus.lock().unwrap();b.status.paused= !b.status.paused;b.generation+=1;}label(ui,"Ctrl + Alt + F12 pauses or resumes gestures globally. Closing the window minimizes it to the taskbar.");});
+if ui.button(if s.paused{"Resume gestures"}else{"Pause gestures"}).clicked(){let mut b=self.bus.lock().unwrap();b.status.paused= !b.status.paused;b.generation+=1;}label(ui,"Ctrl + Alt + F12 pauses or resumes gestures globally. Closing the window hides it in the Windows notification area. Click the Tactrix icon to reopen.");});
                 card().show(ui, |ui| {
                     ui.heading("Configuration");
                     label(ui, "Import or export path");
@@ -594,7 +594,9 @@ impl eframe::App for App {
                 b.status.window =
                     unsafe { FindWindowW(std::ptr::null(), wide("Tactrix").as_ptr()) } as usize;
             }
-            b.status.visible = !ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+            b.status.visible = (b.status.window == 0
+                || unsafe { IsWindowVisible(b.status.window as HWND) != 0 })
+                && !ctx.input(|i| i.viewport().minimized.unwrap_or(false));
             (b.status.clone(), b.cfg.clone(), b.generation)
         };
         if gen != self.gen {
@@ -607,7 +609,11 @@ impl eframe::App for App {
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.quit {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            if s.backend != 0 {
+                runtime::post(&self.bus, runtime::HIDE_TO_TRAY);
+            } else {
+                self.notice = "Notification area is starting. Close again to hide Tactrix.".into();
+            }
             if self.preview {
                 self.testing(false)
             }
