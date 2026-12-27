@@ -1,16 +1,10 @@
-use crate::engine::{Finger,Frame};
+use crate::engine::{Finger, Frame};
 use std::{
-
     io,
     mem::{size_of, zeroed},
     ptr::null_mut,
 };
-use windows_sys::Win32::{
-    Devices::HumanInterfaceDevice::*,
-    Foundation::*,
-
-    UI::Input::*,
-};
+use windows_sys::Win32::{Devices::HumanInterfaceDevice::*, Foundation::*, UI::Input::*};
 
 const PAGE_DIGITIZER: u16 = 0x0d;
 const USAGE_TOUCHPAD: u16 = 5;
@@ -29,6 +23,8 @@ pub fn storage(bytes: u32) -> Vec<usize> {
 impl Descriptor {
     // SAFETY: handle is supplied by Raw Input. All parser calls borrow the owned
     // descriptor and bound output buffers by the lengths requested by Windows.
+    /// # Safety
+    /// The handle must be a live device supplied by Windows Raw Input.
     pub unsafe fn read(device: HANDLE) -> Result<Self, String> {
         let mut bytes = 0;
         if GetRawInputDeviceInfoW(device, RIDI_PREPARSEDDATA, null_mut(), &mut bytes) == u32::MAX
@@ -77,6 +73,8 @@ impl Descriptor {
         })
     }
 
+    /// # Safety
+    /// The stored capabilities must originate from a successful HID parser call.
     pub unsafe fn describe(&self) {
         for c in &self.fields {
             println!("value report={} collection={} page={:02x} usage={:02x}..{:02x} logical={}..{} physical={}..{} units={:x} exp={:x}",
@@ -100,7 +98,9 @@ impl Descriptor {
         }
     }
 
-    pub unsafe fn decode(&self, report: &[u8], verbose:bool) -> Option<Frame> {
+    /// # Safety
+    /// Supply a complete input report from the device owning this descriptor.
+    pub unsafe fn decode(&self, report: &[u8], verbose: bool) -> Option<Frame> {
         let pp = self.data.as_ptr() as isize;
         let value = |page, link, usage| {
             let mut v = 0;
@@ -116,7 +116,8 @@ impl Descriptor {
             ) == HIDP_STATUS_SUCCESS)
                 .then_some(v)
         };
-        let mut frame=Frame::default(); let mut matched=false;
+        let mut frame = Frame::default();
+        let mut matched = false;
         for c in &self.fields {
             let usage = c.Anonymous.Range.UsageMin;
             if c.UsagePage != 1
@@ -144,7 +145,7 @@ impl Descriptor {
             );
             let tips =
                 (status == HIDP_STATUS_SUCCESS).then(|| pressed[..n as usize].contains(&0x42));
-            matched=true;
+            matched = true;
             let axis = |usage, raw| {
                 self.fields
                     .iter()
@@ -174,25 +175,53 @@ impl Descriptor {
                         }) >= 0x47
                 }))
             .then(|| pressed[..n as usize].contains(&0x47));
-            let id=value(PAGE_DIGITIZER,link,0x51);
-            if verbose {            println!("collection={link} id={:?} tip={tips:?} x={x} y={y} count={:?} confidence={confidence:?} nx={:?} ny={:?}", value(PAGE_DIGITIZER,link,0x51), value(PAGE_DIGITIZER,0,0x54),axis(0x30,x),axis(0x31,y));
- }
-            if tips.is_none(){frame.invalid=true;}
-            if tips == Some(true){
-                match (id,axis(0x30,x),axis(0x31,y)) {
-                    (Some(id),Some(nx),Some(ny)) if frame.n<5 && confidence!=Some(false) && !frame.fingers[..frame.n].iter().any(|f|f.id==id) => {
-                        frame.fingers[frame.n]=Finger{id,x:nx as f32,y:ny as f32};frame.n+=1;
+            let id = value(PAGE_DIGITIZER, link, 0x51);
+            if verbose {
+                println!("collection={link} id={:?} tip={tips:?} x={x} y={y} count={:?} confidence={confidence:?} nx={:?} ny={:?}", value(PAGE_DIGITIZER,link,0x51), value(PAGE_DIGITIZER,0,0x54),axis(0x30,x),axis(0x31,y));
+            }
+            if tips.is_none() {
+                frame.invalid = true;
+            }
+            if tips == Some(true) {
+                match (id, axis(0x30, x), axis(0x31, y)) {
+                    (Some(id), Some(nx), Some(ny))
+                        if frame.n < 5
+                            && confidence != Some(false)
+                            && !frame.fingers[..frame.n].iter().any(|f| f.id == id) =>
+                    {
+                        frame.fingers[frame.n] = Finger {
+                            id,
+                            x: nx as f32,
+                            y: ny as f32,
+                        };
+                        frame.n += 1;
                     }
-                    _=>frame.invalid=true
+                    _ => frame.invalid = true,
                 }
             }
         }
-        if let Some(count)=value(PAGE_DIGITIZER,0,0x54){if count!=frame.n as u32{frame.invalid=true}}
+        if let Some(count) = value(PAGE_DIGITIZER, 0, 0x54) {
+            if count != frame.n as u32 {
+                frame.invalid = true
+            }
+        }
         matched.then_some(frame)
     }
-    pub unsafe fn aspect(&self)->Option<f32>{
-        let a=|u| self.fields.iter().find(|f| f.UsagePage==1 && f.Anonymous.NotRange.Usage==u && f.PhysicalMax>f.PhysicalMin && f.Units!=0);
-        let(x,y)=(a(0x30)?,a(0x31)?);if x.Units!=y.Units || x.UnitsExp!=y.UnitsExp{return None}
-        Some((x.PhysicalMax-x.PhysicalMin) as f32/(y.PhysicalMax-y.PhysicalMin) as f32)
+    /// # Safety
+    /// The axis capabilities must originate from the associated HID descriptor.
+    pub unsafe fn aspect(&self) -> Option<f32> {
+        let a = |u| {
+            self.fields.iter().find(|f| {
+                f.UsagePage == 1
+                    && f.Anonymous.NotRange.Usage == u
+                    && f.PhysicalMax > f.PhysicalMin
+                    && f.Units != 0
+            })
+        };
+        let (x, y) = (a(0x30)?, a(0x31)?);
+        if x.Units != y.Units || x.UnitsExp != y.UnitsExp {
+            return None;
+        }
+        Some((x.PhysicalMax - x.PhysicalMin) as f32 / (y.PhysicalMax - y.PhysicalMin) as f32)
     }
 }

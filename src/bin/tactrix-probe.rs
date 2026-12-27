@@ -5,13 +5,12 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    
     Foundation::*,
     System::LibraryLoader::GetModuleHandleW,
     UI::{Input::*, WindowsAndMessaging::*},
 };
 
-use tactrix::hid::{Descriptor,storage};
+use tactrix::hid::{storage, Descriptor};
 const PAGE_DIGITIZER: u16 = 0x0d;
 const USAGE_TOUCHPAD: u16 = 5;
 
@@ -58,7 +57,8 @@ impl Capture {
         }
         for report in payload[8..].chunks_exact(width).take(count) {
             self.reports += 1;
-            self.active_reports += u64::from(descriptor.decode(report,true).is_some_and(|f|f.n>0));
+            self.active_reports +=
+                u64::from(descriptor.decode(report, true).is_some_and(|f| f.n > 0));
         }
     }
 }

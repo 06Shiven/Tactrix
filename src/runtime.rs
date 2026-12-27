@@ -1,77 +1,577 @@
-use crate::actions::{wide,Controller};
-use tactrix::{engine::{Engine,Frame},hid::Descriptor,model::*};
+use crate::actions::{wide, Controller};
 use eframe::egui;
-use std::{collections::HashMap,mem::{size_of,zeroed},ptr::{null,null_mut},sync::{Arc,Mutex,mpsc},time::Instant};
-use windows_sys::Win32::{Foundation::*,Graphics::Gdi::*,System::{LibraryLoader::GetModuleHandleW,Threading::*},UI::{Accessibility::*,Input::{KeyboardAndMouse::*,*},Shell::*,WindowsAndMessaging::*}};
-#[derive(Default,Clone)]pub struct Status{pub device:String,pub aspect:f32,pub reports:u64,pub frame:Frame,pub last:String,pub error:String,pub preview:bool,pub visible:bool,pub paused:bool,pub suspended:bool,pub exe:String,pub latency:u128,pub trail:Vec<(f32,f32)>,pub backend:usize,pub window:usize,pub exit:bool,pub sample_ms:u64,pub active:usize}
-pub struct Shared {pub cfg:Arc<Config>,pub generation:u64,pub ctx:egui::Context,pub status:Status}
-pub type Bus=Arc<Mutex<Shared>>;
-const TRAY:u32=WM_APP+2;
-pub const CONFIG:u32=WM_APP+3;
-pub const PREVIEW:u32=WM_APP+4;
-const FEEDBACK:u32=WM_APP+5;
-static RECEIVER:std::sync::atomic::AtomicIsize=std::sync::atomic::AtomicIsize::new(0);
-unsafe extern "system" fn foreground_event(_:HWINEVENTHOOK,_:u32,_:HWND,_:i32,_:i32,_:u32,_:u32){let h=RECEIVER.load(std::sync::atomic::Ordering::Relaxed);if h!=0{PostMessageW(h as HWND,WM_APP+6,0,0);}}
-pub fn post(bus:&Bus,msg:u32){let hwnd=bus.lock().unwrap().status.backend;if hwnd!=0{unsafe{PostMessageW(hwnd as HWND,msg,0,0);}}}
-pub fn start(bus:Bus)->std::thread::JoinHandle<()>{std::thread::spawn(move||{if let Err(e)=unsafe{listen(&bus)}{let mut b=bus.lock().unwrap();b.status.error=e;b.ctx.request_repaint();}})}
-unsafe fn context()->(usize,String,bool){let h=GetForegroundWindow();let mut pid=0;GetWindowThreadProcessId(h,&mut pid);let p=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,0,pid);let mut buf=[0u16;1024];let mut n=buf.len() as u32;let mut exe=String::new();if !p.is_null(){if QueryFullProcessImageNameW(p,0,buf.as_mut_ptr(),&mut n)!=0{exe=String::from_utf16_lossy(&buf[..n as usize]).rsplit('\\').next().unwrap_or("").to_owned()}CloseHandle(p);}
-let mut r=zeroed();let monitor=MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST);let mut m:MONITORINFO=zeroed();m.cbSize=size_of::<MONITORINFO>() as u32;let full=GetWindowRect(h,&mut r)!=0&&GetMonitorInfoW(monitor,&mut m)!=0&&r.left<=m.rcMonitor.left&&r.right>=m.rcMonitor.right&&r.top<=m.rcMonitor.top&&r.bottom>=m.rcMonitor.bottom&&!matches!(exe.to_ascii_lowercase().as_str(),"explorer.exe"|"tactrix.exe");(h as usize,exe,full)}
-type Work=(Zone,i32,usize,u64);
-unsafe fn listen(bus:&Bus)->Result<(),String>{
-let err=||std::io::Error::last_os_error().to_string();
-let class=wide("Tactrix.Input");let inst=GetModuleHandleW(null());let wc=WNDCLASSW{lpfnWndProc:Some(DefWindowProcW),hInstance:inst,lpszClassName:class.as_ptr(),..zeroed()};RegisterClassW(&wc);
-let h=CreateWindowExW(0,class.as_ptr(),class.as_ptr(),0,0,0,0,0,null_mut(),null_mut(),inst,null());if h.is_null(){return Err(err())}
-let reg=RAWINPUTDEVICE{usUsagePage:13,usUsage:5,dwFlags:RIDEV_INPUTSINK|RIDEV_DEVNOTIFY,hwndTarget:h};if RegisterRawInputDevices(&reg,1,size_of::<RAWINPUTDEVICE>() as u32)==0{return Err(err())}
-let hot=RegisterHotKey(h,1,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F12 as u32)!=0;
-let mut devices=discover(bus);let mut engines:HashMap<usize,Engine>=HashMap::new();
-let mut buf:Vec<usize>=Vec::new();let mut config_gen=u64::MAX;let mut previous_hwnd=0;let mut ctx=context();let mut active=0;let origin=Instant::now();
-let mut tray=Tray::new(h);let mut overlay=crate::overlay::Overlay::new(inst);
-let (tx,rx)=mpsc::sync_channel::<Work>(12);let (feedback,results)=mpsc::channel();
-let background=bus.clone();let handle=h as usize;
-let worker=std::thread::spawn(move||{let mut c=Controller::new();for (z,d,target,generation) in rx{
-{let b=background.lock().unwrap();if b.generation!=generation||b.status.paused||b.status.preview||b.status.suspended||!b.cfg.enabled||b.cfg.gaming{continue}}
-if unsafe{GetForegroundWindow()} as usize!=target{continue}
-if matches!(z.action,Action::CloseWindow|Action::Open|Action::Shortcut){let label=format!("Run {}?\n{}",z.action.label(),z.target);if unsafe{MessageBoxW(null_mut(),wide(&label).as_ptr(),wide("Tactrix · confirm action").as_ptr(),MB_OKCANCEL|MB_ICONQUESTION)}!=IDOK{continue}}
-let r=c.perform(&z,d,target as HWND);if feedback.send((z.action,r)).is_err(){break}unsafe{PostMessageW(handle as HWND,FEEDBACK,0,0);}}});
-RECEIVER.store(h as isize,std::sync::atomic::Ordering::Relaxed);
-let hook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,null_mut(),Some(foreground_event),0,0,WINEVENT_OUTOFCONTEXT);
-{let mut b=bus.lock().unwrap();b.status.backend=h as usize;if !hot{b.status.error="Ctrl+Alt+F12 is in use. Pause gestures in Settings.".into()}tray.set(b.cfg.tray);b.ctx.request_repaint();}
-let mut message:MSG=zeroed();
-while GetMessageW(&mut message,null_mut(),0,0)>0{
-let msg=message.message;let w=message.wParam;let l=message.lParam;
-if message.hwnd!=h {TranslateMessage(&message);DispatchMessageW(&message);continue}
-match msg{
-WM_CLOSE=>break,
-WM_INPUT_DEVICE_CHANGE|WM_POWERBROADCAST=>{devices=discover(bus);engines.clear();}
-WM_HOTKEY=>{let mut b=bus.lock().unwrap();b.status.paused=!b.status.paused;b.generation+=1;b.ctx.request_repaint();for e in engines.values_mut(){e.cancel();}}
-CONFIG=>{let b=bus.lock().unwrap();tray.set(b.cfg.tray);for e in engines.values_mut(){e.cancel();}}
-PREVIEW=>{let b=bus.lock().unwrap();overlay.show(&b.cfg,"System volume",62,h);}
-FEEDBACK=>{while let Ok((action,r))=results.try_recv(){let mut b=bus.lock().unwrap();match r{Ok(Some(level))=>{b.status.last=format!("{} · {level}%",action.label());if b.cfg.overlay&&!ctx.2&&!b.status.suspended{overlay.show(&b.cfg,action.label(),level,h)}},Ok(None)=>b.status.last=action.label().into(),Err(e)=>b.status.error=e}if b.status.visible{b.ctx.request_repaint()}}}
-WM_TIMER if w==2=>{overlay.hide();KillTimer(h,2);}
-TRAY=>{if l as u32==WM_LBUTTONUP||l as u32==WM_RBUTTONUP{let mut b=bus.lock().unwrap();let win=b.status.window as HWND;let choice=if l as u32==WM_LBUTTONUP{1}else{tray.menu(h,&b.cfg,b.status.paused)};match choice{1=>{ShowWindow(win,SW_RESTORE);SetForegroundWindow(win);},2=>b.status.paused=!b.status.paused,3=>{Arc::make_mut(&mut b.cfg).gaming^=true;let _=b.cfg.save(&Config::path());},4=>{b.status.exit=true;},5=>{drop(b);devices=discover(bus);engines.clear();continue},v if v>=100=>{let c=Arc::make_mut(&mut b.cfg);c.manual=v as usize-100;c.auto=false;let _=c.save(&Config::path());},_=>()}b.generation+=1;b.ctx.request_repaint();}}
-WM_INPUT=>{let now=Instant::now();let header=size_of::<RAWINPUTHEADER>() as u32;let mut n=0;if GetRawInputData(l as HRAWINPUT,RID_INPUT,null_mut(),&mut n,header)!=0||n<header+8{continue}buf.resize((n as usize).div_ceil(size_of::<usize>()),0);
-if GetRawInputData(l as HRAWINPUT,RID_INPUT,buf.as_mut_ptr().cast(),&mut n,header)!=n{continue}
-let raw=&*buf.as_ptr().cast::<RAWINPUTHEADER>();let id=raw.hDevice as usize;let Some(desc)=devices.get(&id)else{continue};let payload=std::slice::from_raw_parts(buf.as_ptr().cast::<u8>().add(header as usize),n as usize-header as usize);
-let width=u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;let count=u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;if width==0||count>(payload.len()-8)/width{continue}
-if GetForegroundWindow() as usize!=ctx.0{ctx=context();}
-let mut b=bus.lock().unwrap();let cfg=b.cfg.clone();let profile=cfg.active(&ctx.1);let blocked=!cfg.enabled||b.status.paused||cfg.gaming||matches(&cfg.games,&ctx.1)||matches(&cfg.exclusions,&ctx.1)||cfg.fullscreen&&ctx.2;
-if config_gen!=b.generation||active!=profile||previous_hwnd!=ctx.0{for e in engines.values_mut(){e.cancel()}config_gen=b.generation;active=profile;previous_hwnd=ctx.0}
-b.status.suspended=blocked;b.status.active=profile;b.status.exe.clone_from(&ctx.1);
-let engine=engines.entry(id).or_default();for bytes in payload[8..].chunks_exact(width).take(count){let Some(frame)=desc.decode(bytes,false)else{continue};b.status.reports+=1;let ms=origin.elapsed().as_millis() as u64;
-if blocked{engine.cancel()}else if let Some(fire)=engine.update(&cfg.profiles[profile],&frame,ms){let zone=&cfg.profiles[profile].zones[fire.zone];b.status.last=format!("{} · {} ({:+})",NAMES[fire.zone],zone.action.label(),fire.delta);
-if !b.status.preview{let _=tx.try_send((zone.clone(),fire.delta,ctx.0,b.generation));}}
-b.status.frame=frame;b.status.latency=now.elapsed().as_micros();
-if b.status.preview&&b.status.visible{if frame.n==0{b.status.trail.clear()}else{let p=frame.fingers[0];if b.status.trail.len()==32{b.status.trail.remove(0);}b.status.trail.push((p.x,p.y));}if ms-b.status.sample_ms>=if cfg.battery{65}else{16}||frame.n==0{b.status.sample_ms=ms;b.ctx.request_repaint()}}
-}drop(b);DefWindowProcW(h,msg,w,l);}
-m if m==WM_APP+6=>{ctx=context();let mut b=bus.lock().unwrap();let p=b.cfg.active(&ctx.1);b.status.active=p;b.status.exe.clone_from(&ctx.1);if b.status.visible{b.ctx.request_repaint()}}
-_=>{TranslateMessage(&message);DispatchMessageW(&message);}
-}}
-RECEIVER.store(0,std::sync::atomic::Ordering::Relaxed);UnhookWinEvent(hook);tray.set(false);UnregisterHotKey(h,1);overlay.close();DestroyWindow(h);drop(tx);drop(worker);Ok(())
+use std::{
+    collections::HashMap,
+    mem::{size_of, zeroed},
+    ptr::{null, null_mut},
+    sync::{mpsc, Arc, Mutex},
+    time::Instant,
+};
+use tactrix::{
+    engine::{Engine, Frame},
+    hid::Descriptor,
+    model::*,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::{LibraryLoader::GetModuleHandleW, Threading::*},
+    UI::{
+        Accessibility::*,
+        Input::{KeyboardAndMouse::*, *},
+        Shell::*,
+        WindowsAndMessaging::*,
+    },
+};
+#[derive(Default, Clone)]
+pub struct Status {
+    pub device: String,
+    pub aspect: f32,
+    pub reports: u64,
+    pub frame: Frame,
+    pub last: String,
+    pub error: String,
+    pub preview: bool,
+    pub visible: bool,
+    pub paused: bool,
+    pub suspended: bool,
+    pub exe: String,
+    pub latency: u128,
+    pub trail: Vec<(f32, f32)>,
+    pub backend: usize,
+    pub window: usize,
+    pub exit: bool,
+    pub sample_ms: u64,
+    pub active: usize,
 }
-unsafe fn discover(bus:&Bus)->HashMap<usize,Descriptor>{let mut n=0;let size=size_of::<RAWINPUTDEVICELIST>() as u32;let mut devices=HashMap::new();GetRawInputDeviceList(null_mut(),&mut n,size);let mut list=vec![zeroed::<RAWINPUTDEVICELIST>();n as usize];let n=GetRawInputDeviceList(list.as_mut_ptr(),&mut n,size);let mut label="Waiting for a Precision Touchpad".to_string();let mut aspect=1.65;
-if n!=u32::MAX{for d in list.into_iter().take(n as usize).filter(|d|d.dwType==RIM_TYPEHID){if let Ok(desc)=Descriptor::read(d.hDevice){let mut info:RID_DEVICE_INFO=zeroed();info.cbSize=size_of::<RID_DEVICE_INFO>() as u32;let mut sz=info.cbSize;if GetRawInputDeviceInfoW(d.hDevice,RIDI_DEVICEINFO,(&mut info as *mut RID_DEVICE_INFO).cast(),&mut sz)!=u32::MAX{label=format!("Precision Touchpad · {:04X}:{:04X}",info.Anonymous.hid.dwVendorId,info.Anonymous.hid.dwProductId)}aspect=desc.aspect().unwrap_or(1.65);devices.insert(d.hDevice as usize,desc);}}}let mut b=bus.lock().unwrap();b.status.device=label;b.status.aspect=aspect;b.ctx.request_repaint();devices}
-struct Tray {data:NOTIFYICONDATAW,on:bool}
-impl Tray{unsafe fn new(h:HWND)->Self{let mut data:NOTIFYICONDATAW=zeroed();data.cbSize=size_of::<NOTIFYICONDATAW>() as u32;data.hWnd=h;data.uID=1;data.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;data.uCallbackMessage=TRAY;data.hIcon=LoadIconW(GetModuleHandleW(null()),1 as *const u16);if data.hIcon.is_null(){data.hIcon=LoadIconW(null_mut(),IDI_APPLICATION)}let tip=wide("Tactrix");data.szTip[..tip.len()].copy_from_slice(&tip);Self{data,on:false}}
-unsafe fn set(&mut self,on:bool){if on!=self.on{self.on=Shell_NotifyIconW(if on{NIM_ADD}else{NIM_DELETE},&self.data)!=0&&on}}
-unsafe fn menu(&self,h:HWND,c:&Config,paused:bool)->i32{let m=CreatePopupMenu();for (id,s) in [(1,"Open settings"),(2,if paused{"Resume gestures"}else{"Pause gestures"}),(3,if c.gaming{"Leave gaming mode"}else{"Gaming mode"}),(5,"Restart input discovery"),(4,"Exit Tactrix")]{AppendMenuW(m,MF_STRING,id,wide(s).as_ptr());}AppendMenuW(m,MF_SEPARATOR,0,null());for(i,p)in c.profiles.iter().enumerate(){AppendMenuW(m,MF_STRING,100+i,wide(&p.name).as_ptr());}let mut pos=zeroed();GetCursorPos(&mut pos);SetForegroundWindow(h);let r=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,pos.x,pos.y,0,h,null());DestroyMenu(m);r}}
-
+pub struct Shared {
+    pub cfg: Arc<Config>,
+    pub generation: u64,
+    pub ctx: egui::Context,
+    pub status: Status,
+}
+pub type Bus = Arc<Mutex<Shared>>;
+const TRAY: u32 = WM_APP + 2;
+pub const CONFIG: u32 = WM_APP + 3;
+pub const PREVIEW: u32 = WM_APP + 4;
+const FEEDBACK: u32 = WM_APP + 5;
+static RECEIVER: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+unsafe extern "system" fn foreground_event(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    let h = RECEIVER.load(std::sync::atomic::Ordering::Relaxed);
+    if h != 0 {
+        PostMessageW(h as HWND, WM_APP + 6, 0, 0);
+    }
+}
+pub fn post(bus: &Bus, msg: u32) {
+    let hwnd = bus.lock().unwrap().status.backend;
+    if hwnd != 0 {
+        unsafe {
+            PostMessageW(hwnd as HWND, msg, 0, 0);
+        }
+    }
+}
+pub fn start(bus: Bus) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        if let Err(e) = unsafe { listen(&bus) } {
+            let mut b = bus.lock().unwrap();
+            b.status.error = e;
+            b.ctx.request_repaint();
+        }
+    })
+}
+unsafe fn context() -> (usize, String, bool) {
+    let h = GetForegroundWindow();
+    let mut pid = 0;
+    GetWindowThreadProcessId(h, &mut pid);
+    let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    let mut buf = [0u16; 1024];
+    let mut n = buf.len() as u32;
+    let mut exe = String::new();
+    if !p.is_null() {
+        if QueryFullProcessImageNameW(p, 0, buf.as_mut_ptr(), &mut n) != 0 {
+            exe = String::from_utf16_lossy(&buf[..n as usize])
+                .rsplit('\\')
+                .next()
+                .unwrap_or("")
+                .to_owned()
+        }
+        CloseHandle(p);
+    }
+    let mut r = zeroed();
+    let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+    let mut m: MONITORINFO = zeroed();
+    m.cbSize = size_of::<MONITORINFO>() as u32;
+    let full = GetWindowRect(h, &mut r) != 0
+        && GetMonitorInfoW(monitor, &mut m) != 0
+        && r.left <= m.rcMonitor.left
+        && r.right >= m.rcMonitor.right
+        && r.top <= m.rcMonitor.top
+        && r.bottom >= m.rcMonitor.bottom
+        && !matches!(
+            exe.to_ascii_lowercase().as_str(),
+            "explorer.exe" | "tactrix.exe"
+        );
+    (h as usize, exe, full)
+}
+type Work = (Zone, i32, usize, u64);
+unsafe fn listen(bus: &Bus) -> Result<(), String> {
+    let err = || std::io::Error::last_os_error().to_string();
+    let class = wide("Tactrix.Input");
+    let inst = GetModuleHandleW(null());
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(DefWindowProcW),
+        hInstance: inst,
+        lpszClassName: class.as_ptr(),
+        ..zeroed()
+    };
+    RegisterClassW(&wc);
+    let h = CreateWindowExW(
+        0,
+        class.as_ptr(),
+        class.as_ptr(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        null_mut(),
+        null_mut(),
+        inst,
+        null(),
+    );
+    if h.is_null() {
+        return Err(err());
+    }
+    let reg = RAWINPUTDEVICE {
+        usUsagePage: 13,
+        usUsage: 5,
+        dwFlags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
+        hwndTarget: h,
+    };
+    if RegisterRawInputDevices(&reg, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+        return Err(err());
+    }
+    let hot = RegisterHotKey(h, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F12 as u32) != 0;
+    let mut devices = discover(bus);
+    let mut engines: HashMap<usize, Engine> = HashMap::new();
+    let mut buf: Vec<usize> = Vec::new();
+    let mut config_gen = u64::MAX;
+    let mut previous_hwnd = 0;
+    let mut ctx = context();
+    let mut active = 0;
+    let origin = Instant::now();
+    let mut tray = Tray::new(h);
+    let mut overlay = crate::overlay::Overlay::new(inst);
+    let (tx, rx) = mpsc::sync_channel::<Work>(12);
+    let (feedback, results) = mpsc::channel();
+    let background = bus.clone();
+    let handle = h as usize;
+    let worker = std::thread::spawn(move || {
+        let mut c = Controller::new();
+        for (z, d, target, generation) in rx {
+            {
+                let b = background.lock().unwrap();
+                if b.generation != generation
+                    || b.status.paused
+                    || b.status.preview
+                    || b.status.suspended
+                    || !b.cfg.enabled
+                    || b.cfg.gaming
+                {
+                    continue;
+                }
+            }
+            if unsafe { GetForegroundWindow() } as usize != target {
+                continue;
+            }
+            if matches!(
+                z.action,
+                Action::CloseWindow | Action::Open | Action::Shortcut
+            ) {
+                let label = format!("Run {}?\n{}", z.action.label(), z.target);
+                if unsafe {
+                    MessageBoxW(
+                        null_mut(),
+                        wide(&label).as_ptr(),
+                        wide("Tactrix · confirm action").as_ptr(),
+                        MB_OKCANCEL | MB_ICONQUESTION,
+                    )
+                } != IDOK
+                {
+                    continue;
+                }
+            }
+            let r = c.perform(&z, d, target as HWND);
+            if feedback.send((z.action, r)).is_err() {
+                break;
+            }
+            unsafe {
+                PostMessageW(handle as HWND, FEEDBACK, 0, 0);
+            }
+        }
+    });
+    RECEIVER.store(h as isize, std::sync::atomic::Ordering::Relaxed);
+    let hook = SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_FOREGROUND,
+        null_mut(),
+        Some(foreground_event),
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT,
+    );
+    {
+        let mut b = bus.lock().unwrap();
+        b.status.backend = h as usize;
+        if !hot {
+            b.status.error = "Ctrl+Alt+F12 is in use. Pause gestures in Settings.".into()
+        }
+        tray.set(b.cfg.tray);
+        b.ctx.request_repaint();
+    }
+    let mut message: MSG = zeroed();
+    while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+        let msg = message.message;
+        let w = message.wParam;
+        let l = message.lParam;
+        if message.hwnd != h {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+            continue;
+        }
+        match msg {
+            WM_CLOSE => break,
+            WM_INPUT_DEVICE_CHANGE | WM_POWERBROADCAST => {
+                devices = discover(bus);
+                engines.clear();
+            }
+            WM_HOTKEY => {
+                let mut b = bus.lock().unwrap();
+                b.status.paused = !b.status.paused;
+                b.generation += 1;
+                b.ctx.request_repaint();
+                for e in engines.values_mut() {
+                    e.cancel();
+                }
+            }
+            CONFIG => {
+                let b = bus.lock().unwrap();
+                tray.set(b.cfg.tray);
+                for e in engines.values_mut() {
+                    e.cancel();
+                }
+            }
+            PREVIEW => {
+                let b = bus.lock().unwrap();
+                overlay.show(&b.cfg, "System volume", 62, h);
+            }
+            FEEDBACK => {
+                while let Ok((action, r)) = results.try_recv() {
+                    let mut b = bus.lock().unwrap();
+                    match r {
+                        Ok(Some(level)) => {
+                            b.status.last = format!("{} · {level}%", action.label());
+                            if b.cfg.overlay && !ctx.2 && !b.status.suspended {
+                                overlay.show(&b.cfg, action.label(), level, h)
+                            }
+                        }
+                        Ok(None) => b.status.last = action.label().into(),
+                        Err(e) => b.status.error = e,
+                    }
+                    if b.status.visible {
+                        b.ctx.request_repaint()
+                    }
+                }
+            }
+            WM_TIMER if w == 2 => {
+                overlay.hide();
+                KillTimer(h, 2);
+            }
+            TRAY => {
+                if l as u32 == WM_LBUTTONUP || l as u32 == WM_RBUTTONUP {
+                    let mut b = bus.lock().unwrap();
+                    let win = b.status.window as HWND;
+                    let choice = if l as u32 == WM_LBUTTONUP {
+                        1
+                    } else {
+                        tray.menu(h, &b.cfg, b.status.paused)
+                    };
+                    match choice {
+                        1 => {
+                            ShowWindow(win, SW_RESTORE);
+                            SetForegroundWindow(win);
+                        }
+                        2 => b.status.paused = !b.status.paused,
+                        3 => {
+                            Arc::make_mut(&mut b.cfg).gaming ^= true;
+                            let _ = b.cfg.save(&Config::path());
+                        }
+                        4 => {
+                            b.status.exit = true;
+                        }
+                        5 => {
+                            drop(b);
+                            devices = discover(bus);
+                            engines.clear();
+                            continue;
+                        }
+                        v if v >= 100 => {
+                            let c = Arc::make_mut(&mut b.cfg);
+                            c.manual = v as usize - 100;
+                            c.auto = false;
+                            let _ = c.save(&Config::path());
+                        }
+                        _ => (),
+                    }
+                    b.generation += 1;
+                    b.ctx.request_repaint();
+                }
+            }
+            WM_INPUT => {
+                let now = Instant::now();
+                let header = size_of::<RAWINPUTHEADER>() as u32;
+                let mut n = 0;
+                if GetRawInputData(l as HRAWINPUT, RID_INPUT, null_mut(), &mut n, header) != 0
+                    || n < header + 8
+                {
+                    continue;
+                }
+                buf.resize((n as usize).div_ceil(size_of::<usize>()), 0);
+                if GetRawInputData(
+                    l as HRAWINPUT,
+                    RID_INPUT,
+                    buf.as_mut_ptr().cast(),
+                    &mut n,
+                    header,
+                ) != n
+                {
+                    continue;
+                }
+                let raw = &*buf.as_ptr().cast::<RAWINPUTHEADER>();
+                let id = raw.hDevice as usize;
+                let Some(desc) = devices.get(&id) else {
+                    continue;
+                };
+                let payload = std::slice::from_raw_parts(
+                    buf.as_ptr().cast::<u8>().add(header as usize),
+                    n as usize - header as usize,
+                );
+                let width = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
+                let count = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+                if width == 0 || count > (payload.len() - 8) / width {
+                    continue;
+                }
+                if GetForegroundWindow() as usize != ctx.0 {
+                    ctx = context();
+                }
+                let mut b = bus.lock().unwrap();
+                let cfg = b.cfg.clone();
+                let profile = cfg.active(&ctx.1);
+                let blocked = !cfg.enabled
+                    || b.status.paused
+                    || cfg.gaming
+                    || matches(&cfg.games, &ctx.1)
+                    || matches(&cfg.exclusions, &ctx.1)
+                    || cfg.fullscreen && ctx.2;
+                if config_gen != b.generation || active != profile || previous_hwnd != ctx.0 {
+                    for e in engines.values_mut() {
+                        e.cancel()
+                    }
+                    config_gen = b.generation;
+                    active = profile;
+                    previous_hwnd = ctx.0
+                }
+                b.status.suspended = blocked;
+                b.status.active = profile;
+                b.status.exe.clone_from(&ctx.1);
+                let engine = engines.entry(id).or_default();
+                for bytes in payload[8..].chunks_exact(width).take(count) {
+                    let Some(frame) = desc.decode(bytes, false) else {
+                        continue;
+                    };
+                    b.status.reports += 1;
+                    let ms = origin.elapsed().as_millis() as u64;
+                    if blocked {
+                        engine.cancel()
+                    } else if let Some(fire) = engine.update(&cfg.profiles[profile], &frame, ms) {
+                        let zone = &cfg.profiles[profile].zones[fire.zone];
+                        b.status.last = format!(
+                            "{} · {} ({:+})",
+                            NAMES[fire.zone],
+                            zone.action.label(),
+                            fire.delta
+                        );
+                        if !b.status.preview {
+                            let _ = tx.try_send((zone.clone(), fire.delta, ctx.0, b.generation));
+                        }
+                    }
+                    b.status.frame = frame;
+                    b.status.latency = now.elapsed().as_micros();
+                    if b.status.preview && b.status.visible {
+                        if frame.n == 0 {
+                            b.status.trail.clear()
+                        } else {
+                            let p = frame.fingers[0];
+                            if b.status.trail.len() == 32 {
+                                b.status.trail.remove(0);
+                            }
+                            b.status.trail.push((p.x, p.y));
+                        }
+                        if ms - b.status.sample_ms >= if cfg.battery { 65 } else { 16 }
+                            || frame.n == 0
+                        {
+                            b.status.sample_ms = ms;
+                            b.ctx.request_repaint()
+                        }
+                    }
+                }
+                drop(b);
+                DefWindowProcW(h, msg, w, l);
+            }
+            m if m == WM_APP + 6 => {
+                ctx = context();
+                let mut b = bus.lock().unwrap();
+                let p = b.cfg.active(&ctx.1);
+                b.status.active = p;
+                b.status.exe.clone_from(&ctx.1);
+                if b.status.visible {
+                    b.ctx.request_repaint()
+                }
+            }
+            _ => {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+    RECEIVER.store(0, std::sync::atomic::Ordering::Relaxed);
+    UnhookWinEvent(hook);
+    tray.set(false);
+    UnregisterHotKey(h, 1);
+    overlay.close();
+    DestroyWindow(h);
+    drop(tx);
+    drop(worker);
+    Ok(())
+}
+unsafe fn discover(bus: &Bus) -> HashMap<usize, Descriptor> {
+    let mut n = 0;
+    let size = size_of::<RAWINPUTDEVICELIST>() as u32;
+    let mut devices = HashMap::new();
+    GetRawInputDeviceList(null_mut(), &mut n, size);
+    let mut list = vec![zeroed::<RAWINPUTDEVICELIST>(); n as usize];
+    let n = GetRawInputDeviceList(list.as_mut_ptr(), &mut n, size);
+    let mut label = "Waiting for a Precision Touchpad".to_string();
+    let mut aspect = 1.65;
+    if n != u32::MAX {
+        for d in list
+            .into_iter()
+            .take(n as usize)
+            .filter(|d| d.dwType == RIM_TYPEHID)
+        {
+            if let Ok(desc) = Descriptor::read(d.hDevice) {
+                let mut info: RID_DEVICE_INFO = zeroed();
+                info.cbSize = size_of::<RID_DEVICE_INFO>() as u32;
+                let mut sz = info.cbSize;
+                if GetRawInputDeviceInfoW(
+                    d.hDevice,
+                    RIDI_DEVICEINFO,
+                    (&mut info as *mut RID_DEVICE_INFO).cast(),
+                    &mut sz,
+                ) != u32::MAX
+                {
+                    label = format!(
+                        "Precision Touchpad · {:04X}:{:04X}",
+                        info.Anonymous.hid.dwVendorId, info.Anonymous.hid.dwProductId
+                    )
+                }
+                aspect = desc.aspect().unwrap_or(1.65);
+                devices.insert(d.hDevice as usize, desc);
+            }
+        }
+    }
+    let mut b = bus.lock().unwrap();
+    b.status.device = label;
+    b.status.aspect = aspect;
+    b.ctx.request_repaint();
+    devices
+}
+struct Tray {
+    data: NOTIFYICONDATAW,
+    on: bool,
+}
+impl Tray {
+    unsafe fn new(h: HWND) -> Self {
+        let mut data: NOTIFYICONDATAW = zeroed();
+        data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = h;
+        data.uID = 1;
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.uCallbackMessage = TRAY;
+        data.hIcon = LoadIconW(GetModuleHandleW(null()), std::ptr::dangling::<u16>());
+        if data.hIcon.is_null() {
+            data.hIcon = LoadIconW(null_mut(), IDI_APPLICATION)
+        }
+        let tip = wide("Tactrix");
+        data.szTip[..tip.len()].copy_from_slice(&tip);
+        Self { data, on: false }
+    }
+    unsafe fn set(&mut self, on: bool) {
+        if on != self.on {
+            self.on =
+                Shell_NotifyIconW(if on { NIM_ADD } else { NIM_DELETE }, &self.data) != 0 && on
+        }
+    }
+    unsafe fn menu(&self, h: HWND, c: &Config, paused: bool) -> i32 {
+        let m = CreatePopupMenu();
+        for (id, s) in [
+            (1, "Open settings"),
+            (
+                2,
+                if paused {
+                    "Resume gestures"
+                } else {
+                    "Pause gestures"
+                },
+            ),
+            (
+                3,
+                if c.gaming {
+                    "Leave gaming mode"
+                } else {
+                    "Gaming mode"
+                },
+            ),
+            (5, "Restart input discovery"),
+            (4, "Exit Tactrix"),
+        ] {
+            AppendMenuW(m, MF_STRING, id, wide(s).as_ptr());
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
+        for (i, p) in c.profiles.iter().enumerate() {
+            AppendMenuW(m, MF_STRING, 100 + i, wide(&p.name).as_ptr());
+        }
+        let mut pos = zeroed();
+        GetCursorPos(&mut pos);
+        SetForegroundWindow(h);
+        let r = TrackPopupMenu(
+            m,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pos.x,
+            pos.y,
+            0,
+            h,
+            null(),
+        );
+        DestroyMenu(m);
+        r
+    }
+}
