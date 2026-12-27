@@ -24,3 +24,10 @@ Use a local interactive session. For each edge, check the normalized starting po
 ## Distribution
 
 Rustyard accepts registry entries for open-source Rust projects and reads release information from GitHub. Its official instructions specify a TOML entry under registry/apps. A listing needs the actual repository, an approved open-source license and a usable published release before installation can be tested. [Rustyard contribution guide](https://github.com/rustyardorg/rustyard/blob/main/CONTRIBUTING.md)
+
+## Local validation for the 0.2 desktop build
+
+The G14 user capture contained 2,537 reports, including 2,528 with a tip down. An active contact was decoded near normalized (0.379, 0.728). This validates absolute single-finger input.
+
+One local x64 desktop smoke run used isolated settings with gestures disabled, the tray disabled and the editor visible. Time to editor window discovery was 0.14 s. Working set and private memory were 107.20 / 109.17 MiB open and 107.55 / 99.46 MiB minimized. Process CPU time increased by 0.016 s during a three-second minimized idle sample. Closing minimized the editor and restoring the same window succeeded. A short idle sample cannot establish sustained CPU or battery use. Memory currently exceeds the background target. Active gesture CPU and full physical action latency have yet to be measured.
+
