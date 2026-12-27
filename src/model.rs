@@ -257,6 +257,7 @@ pub struct Config {
     pub duration: u32,
     pub overlay_top: bool,
     pub overlay_width: i32,
+    pub hold_edge_cursor: bool,
     pub battery: bool,
     pub tutorial: bool,
 }
@@ -277,6 +278,7 @@ impl Default for Config {
             duration: 850,
             overlay_top: false,
             overlay_width: 236,
+            hold_edge_cursor: true,
             battery: false,
             tutorial: true,
         }

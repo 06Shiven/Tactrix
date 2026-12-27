@@ -269,6 +269,7 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
         tray.ensure();
         b.ctx.request_repaint();
     }
+    let mut cursor = CursorHold::new(h);
     let mut message: MSG = zeroed();
     while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
         let msg = message.message;
@@ -281,11 +282,14 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
         }
         match msg {
             WM_CLOSE => break,
+            WM_TIMER if w == CURSOR_TIMER => cursor.expire(),
             m if m == WM_APP + 7 || m == WM_INPUT_DEVICE_CHANGE || m == WM_POWERBROADCAST => {
+                cursor.release();
                 devices = discover(bus);
                 engines.clear();
             }
             WM_HOTKEY => {
+                cursor.release();
                 let mut b = bus.lock().unwrap();
                 b.status.paused = !b.status.paused;
                 b.generation += 1;
@@ -295,6 +299,7 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
                 }
             }
             CONFIG => {
+                cursor.release();
                 for e in engines.values_mut() {
                     e.configuration_changed();
                 }
@@ -345,6 +350,7 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
                 }
             }
             TRAY | TRAY_EVENT => {
+                cursor.release();
                 if l as u32 == WM_LBUTTONUP || l as u32 == WM_RBUTTONUP {
                     let (cfg, paused, win) = {
                         let b = bus.lock().unwrap();
@@ -466,6 +472,20 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
                             let _ = tx.try_send((zone.clone(), fire.delta, ctx.0, b.generation));
                         }
                     }
+                    let want_hold = cfg.hold_edge_cursor
+                        && !blocked
+                        && !b.status.preview
+                        && frame.n == 1
+                        && !frame.invalid
+                        && engine.holding_edge_slider(&cfg.profiles[profile]);
+                    if want_hold
+                        && GetAsyncKeyState(VK_LBUTTON.into()) >= 0
+                        && GetAsyncKeyState(VK_RBUTTON.into()) >= 0
+                    {
+                        cursor.hold();
+                    } else {
+                        cursor.release();
+                    }
                     b.status.frame = frame;
                     b.status.latency = now.elapsed().as_micros();
                     if b.status.preview && b.status.visible {
@@ -490,6 +510,7 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
                 DefWindowProcW(h, msg, w, l);
             }
             m if m == WM_APP + 6 => {
+                cursor.release();
                 ctx = context();
                 let mut b = bus.lock().unwrap();
                 let p = b.cfg.active(&ctx.1);
@@ -509,6 +530,7 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
     UnhookWinEvent(hook);
     Shell_NotifyIconW(NIM_DELETE, &tray.data);
     UnregisterHotKey(h, 1);
+    cursor.release();
     overlay.close();
     DestroyWindow(h);
     drop(tx);
@@ -625,6 +647,79 @@ impl Tray {
         );
         DestroyMenu(m);
         r
+    }
+}
+
+const CURSOR_TIMER: usize = 3;
+struct CursorHold {
+    host: HWND,
+    owned: Option<(RECT, Instant)>,
+}
+fn same_rect(a: RECT, b: RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+impl CursorHold {
+    fn new(host: HWND) -> Self {
+        Self { host, owned: None }
+    }
+    unsafe fn hold(&mut self) {
+        if let Some((_, last)) = &mut self.owned {
+            *last = Instant::now();
+            return;
+        }
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let desktop = RECT {
+            left: x,
+            top: y,
+            right: x + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        };
+        let mut original = zeroed();
+        let mut pt = zeroed();
+        // Leave confinement owned by a game or another application alone.
+        if GetClipCursor(&mut original) == 0
+            || !same_rect(original, desktop)
+            || GetCursorPos(&mut pt) == 0
+        {
+            return;
+        }
+        let rect = RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x + 1,
+            bottom: pt.y + 1,
+        };
+        if SetTimer(self.host, CURSOR_TIMER, 100, None) == 0 {
+            return;
+        }
+        if ClipCursor(&rect) != 0 {
+            self.owned = Some((rect, Instant::now()));
+        } else {
+            KillTimer(self.host, CURSOR_TIMER);
+        }
+    }
+    unsafe fn expire(&mut self) {
+        if self
+            .owned
+            .is_some_and(|(_, t)| t.elapsed() >= std::time::Duration::from_millis(250))
+        {
+            self.release();
+        }
+    }
+    unsafe fn release(&mut self) {
+        if let Some((rect, _)) = self.owned.take() {
+            let mut current = zeroed();
+            if GetClipCursor(&mut current) != 0 && same_rect(rect, current) {
+                ClipCursor(null());
+            }
+            KillTimer(self.host, CURSOR_TIMER);
+        }
+    }
+}
+impl Drop for CursorHold {
+    fn drop(&mut self) {
+        unsafe { self.release() }
     }
 }
 

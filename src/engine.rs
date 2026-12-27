@@ -47,6 +47,16 @@ impl Engine {
         }
         self.last_tap = None;
     }
+    pub fn holding_edge_slider(&self, profile: &Profile) -> bool {
+        self.stroke.as_ref().is_some_and(|s| {
+            let zone = &profile.zones[s.zone];
+            s.fired
+                && matches!(s.zone, 1 | 3 | 5 | 7)
+                && zone.fingers == 1
+                && matches!(zone.gesture, Gesture::Horizontal | Gesture::Vertical)
+                && zone.action.continuous()
+        })
+    }
     fn ready(&self, i: usize, t: u64, cd: u32) -> bool {
         !self
             .last_fire
@@ -254,5 +264,31 @@ mod tests {
         c.profiles.push(p);
         assert_eq!(c.active("EDITOR.EXE"), 1);
         assert_eq!(c.active("else.exe"), 0)
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+    #[test]
+    fn cursor_hold_follows_the_recognized_stroke() {
+        let p = Profile::default();
+        let mut e = Engine::default();
+        let mut f = Frame {
+            n: 1,
+            ..Default::default()
+        };
+        f.fingers[0] = Finger {
+            id: 1,
+            x: 0.97,
+            y: 0.6,
+        };
+        e.update(&p, &f, 0);
+        assert!(!e.holding_edge_slider(&p));
+        f.fingers[0].y = 0.4;
+        assert!(e.update(&p, &f, 100).is_some());
+        assert!(e.holding_edge_slider(&p));
+        e.update(&p, &Frame::default(), 120);
+        assert!(!e.holding_edge_slider(&p));
     }
 }
