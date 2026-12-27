@@ -122,12 +122,23 @@ unsafe fn context() -> (usize, String, bool) {
     (h as usize, exe, full)
 }
 type Work = (Zone, i32, usize, u64);
+// Broadcasts are delivered directly to the window procedure. Queue discovery on
+// the message-loop thread so a system callback cannot re-enter gesture state.
+unsafe extern "system" fn host_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if matches!(
+        msg,
+        WM_POWERBROADCAST | WM_INPUT_DEVICE_CHANGE | WM_DISPLAYCHANGE
+    ) {
+        PostMessageW(h, WM_APP + 7, 0, 0);
+    }
+    DefWindowProcW(h, msg, w, l)
+}
 unsafe fn listen(bus: &Bus) -> Result<(), String> {
     let err = || std::io::Error::last_os_error().to_string();
     let class = wide("Tactrix.Input");
     let inst = GetModuleHandleW(null());
     let wc = WNDCLASSW {
-        lpfnWndProc: Some(DefWindowProcW),
+        lpfnWndProc: Some(host_proc),
         hInstance: inst,
         lpszClassName: class.as_ptr(),
         ..zeroed()
@@ -209,6 +220,11 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
                     continue;
                 }
             }
+            if background.lock().unwrap().generation != generation
+                || GetForegroundWindow() as usize != target
+            {
+                continue;
+            }
             let r = c.perform(&z, d, target as HWND);
             if feedback.send((z.action, r)).is_err() {
                 break;
@@ -249,7 +265,7 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
         }
         match msg {
             WM_CLOSE => break,
-            WM_INPUT_DEVICE_CHANGE | WM_POWERBROADCAST => {
+            m if m == WM_APP + 7 || m == WM_INPUT_DEVICE_CHANGE || m == WM_POWERBROADCAST => {
                 devices = discover(bus);
                 engines.clear();
             }
@@ -306,7 +322,7 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
                     };
                     match choice {
                         1 => {
-                            ShowWindow(win, SW_RESTORE);
+                            ShowWindowAsync(win, SW_RESTORE);
                             SetForegroundWindow(win);
                         }
                         2 => b.status.paused = !b.status.paused,
