@@ -20,7 +20,7 @@ Select an edge or corner to edit its assignment. Drag the highlighted boundary o
 | Bottom edge | Swipe horizontally for the previous or next track |
 | Corners and main area | Custom actions disabled |
 
-Windows keeps processing native input during a custom gesture. Cursor motion or a native gesture can occur alongside an assignment. A stroke must begin inside the assigned region. Disabled corners reserve their space. At an overlap, the region drawn on top wins.
+One-finger edge sliders hold the Windows pointer after activation and release it on lift. A small initial movement is possible before recognition. This briefly holds an external mouse too. Disable **Settings → Hold cursor during one-finger edge sliders** to allow unrestricted motion. Live preview leaves the pointer free. A stroke must begin inside the assigned region. Disabled corners reserve their space. At an overlap, the region drawn on top wins.
 
 ## Controls
 
@@ -28,7 +28,7 @@ Windows keeps processing native input during a custom gesture. Cursor motion or 
 - Use **Actions** to assign volume, brightness, microphone or speaker mute, media keys, window management, desktop shortcuts or an explicit file or website target. Keyboard sequences accept comma-separated chords such as `Ctrl+Shift+P, Enter`. Sensitive assignments ask for confirmation.
 - Use **Profiles** to duplicate and name profiles, match foreground executable names and set exclusions. Gaming mode suspends gestures. Automatic profiles return to Default when nothing matches.
 - Press **Ctrl+Alt+F12** to pause or resume. **Settings** also provides a pause control. The status bar reports a shortcut conflict if Windows cannot register the global shortcut.
-- Closing the window minimizes it to the taskbar. Use **Settings → Exit application** or the tray menu to quit.
+- Closing the window hides it in the Windows notification area while gestures stay active. Open the hidden-icons arrow and click the purple Tactrix icon to restore the editor. Windows may also show the icon directly on the taskbar. Use **Settings → Exit application** or the tray menu to quit.
 - **Settings** includes optional launch at sign-in, import/export and battery-saving preview updates. **Appearance** controls overlays. **Diagnostics** exports a local report.
 
 To uninstall, turn off launch at sign-in, exit Tactrix and remove the executable. The settings directory can be removed separately. Keep a copy first if you want to retain your profiles.
