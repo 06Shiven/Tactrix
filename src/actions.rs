@@ -312,3 +312,29 @@ fn chord(keys: &[u16]) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_sequences_validate_before_sending_input() {
+        assert_eq!(
+            sequence("Ctrl+Shift+P, Enter").unwrap(),
+            vec![vec![VK_CONTROL, VK_SHIFT, 0x50], vec![VK_RETURN]]
+        );
+        assert!(sequence("Ctrl+F25").is_err());
+        assert!(sequence("Ctrl+A,").is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the local interactive Windows audio and display devices"]
+    fn physical_audio_and_brightness_endpoints() {
+        let mut ctl = Controller::new();
+        let endpoint = ctl.endpoint(false).expect("default speaker endpoint");
+        let volume = unsafe { endpoint.GetMasterVolumeLevelScalar().unwrap() };
+        assert!((0.0..=1.0).contains(&volume));
+        let level = ctl.brightness(0).expect("read internal panel level");
+        assert!((0..=100).contains(&level));
+    }
+}

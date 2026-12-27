@@ -373,3 +373,35 @@ impl Config {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configuration_round_trip_and_replacement() {
+        let dir =
+            std::env::temp_dir().join(format!("tactrix-settings-test-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let mut cfg = Config::default();
+        cfg.save(&path).unwrap();
+        cfg.profiles[0].zones[5].w = 0.2;
+        cfg.save(&path).unwrap();
+        let loaded = Config::read(&path).unwrap();
+        assert_eq!(hit(&loaded.profiles[0], 0.85, 0.5), 5);
+        assert!(!path.with_extension("json.tmp").exists());
+        fs::write(&path, b"{}broken").unwrap();
+        assert!(Config::read(&path).is_err());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn reject_unusable_imports() {
+        let mut cfg = Config::default();
+        cfg.profiles[0].zones[2].w = 0.8;
+        assert!(!cfg.valid());
+        cfg.profiles.clear();
+        assert!(!cfg.valid());
+    }
+}
