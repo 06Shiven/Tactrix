@@ -275,14 +275,14 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
                 b.generation += 1;
                 b.ctx.request_repaint();
                 for e in engines.values_mut() {
-                    e.cancel();
+                    e.configuration_changed();
                 }
             }
             CONFIG => {
                 let b = bus.lock().unwrap();
                 tray.set(b.cfg.tray);
                 for e in engines.values_mut() {
-                    e.cancel();
+                    e.configuration_changed();
                 }
             }
             PREVIEW => {
@@ -399,7 +399,7 @@ unsafe fn listen(bus: &Bus) -> Result<(), String> {
                     || cfg.fullscreen && ctx.2;
                 if config_gen != b.generation || active != profile || previous_hwnd != ctx.0 {
                     for e in engines.values_mut() {
-                        e.cancel()
+                        e.configuration_changed()
                     }
                     config_gen = b.generation;
                     active = profile;

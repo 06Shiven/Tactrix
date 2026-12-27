@@ -117,7 +117,7 @@ impl Descriptor {
                 .then_some(v)
         };
         let mut frame = Frame::default();
-        let mut matched = false;
+        let mut slots = 0;
         for c in &self.fields {
             let usage = c.Anonymous.Range.UsageMin;
             if c.UsagePage != 1
@@ -128,7 +128,9 @@ impl Descriptor {
                 continue;
             }
             let link = c.LinkCollection;
+            slots += 1;
             let (Some(x), Some(y)) = (value(1, link, 0x30), value(1, link, 0x31)) else {
+                frame.invalid = true;
                 continue;
             };
             let mut pressed = [0u16; 32];
@@ -145,7 +147,7 @@ impl Descriptor {
             );
             let tips =
                 (status == HIDP_STATUS_SUCCESS).then(|| pressed[..n as usize].contains(&0x42));
-            matched = true;
+
             let axis = |usage, raw| {
                 self.fields
                     .iter()
@@ -200,12 +202,12 @@ impl Descriptor {
                 }
             }
         }
+        // Contact Count includes records with Tip Switch clear (lift-off).
+        // Counts above the available slots indicate an incomplete hybrid frame.
         if let Some(count) = value(PAGE_DIGITIZER, 0, 0x54) {
-            if count != frame.n as u32 {
-                frame.invalid = true
-            }
+            frame.invalid |= !complete_report(slots, count, frame.n);
         }
-        matched.then_some(frame)
+        (slots > 0).then_some(frame)
     }
     /// # Safety
     /// The axis capabilities must originate from the associated HID descriptor.
@@ -223,5 +225,50 @@ impl Descriptor {
             return None;
         }
         Some((x.PhysicalMax - x.PhysicalMin) as f32 / (y.PhysicalMax - y.PhysicalMin) as f32)
+    }
+}
+
+fn complete_report(slots: u32, records: u32, tips_down: usize) -> bool {
+    records <= slots && tips_down <= records as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        engine::{Engine, Finger},
+        model::Profile,
+    };
+
+    #[test]
+    fn lift_rearms_after_a_center_contact() {
+        let mut engine = Engine::default();
+        let profile = Profile::default();
+        let mut sample = Frame {
+            n: 1,
+            ..Default::default()
+        };
+        sample.fingers[0] = Finger {
+            id: 0,
+            x: 0.5,
+            y: 0.5,
+        };
+        assert!(engine.update(&profile, &sample, 0).is_none());
+        let lifted = Frame {
+            invalid: !complete_report(5, 1, 0),
+            ..Default::default()
+        };
+        engine.update(&profile, &lifted, 50);
+        sample.fingers[0].x = 0.96;
+        engine.update(&profile, &sample, 100);
+        sample.fingers[0].y = 0.25;
+        assert_eq!(engine.update(&profile, &sample, 200).unwrap().zone, 5);
+    }
+
+    #[test]
+    fn partial_lifts_and_hybrid_reports_are_distinct() {
+        assert!(complete_report(5, 2, 1));
+        assert!(!complete_report(1, 2, 1));
+        assert!(!complete_report(1, 0, 1));
     }
 }

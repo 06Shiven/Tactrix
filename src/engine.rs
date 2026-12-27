@@ -40,6 +40,13 @@ impl Engine {
         self.blocked = true;
         self.last_tap = None
     }
+    /// Preserve an already observed lift when switching out of preview.
+    pub fn configuration_changed(&mut self) {
+        if self.stroke.is_some() {
+            self.cancel();
+        }
+        self.last_tap = None;
+    }
     fn ready(&self, i: usize, t: u64, cd: u32) -> bool {
         !self
             .last_fire
